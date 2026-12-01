@@ -4,10 +4,12 @@ Protocol received from a display (one command per line):
     Start:<name>;<department>;<camera>;<printer>;<scanner>;<sort>\n
     Stop:<name>;<department>;<camera>;<printer>;<scanner>;<sort>\n
 The device and sort fields are optional for compatibility with old displays.
+For Stop, the owning worker only uses the prefix, not the menu values.
 """
 
 from __future__ import annotations
 
+import atexit
 import importlib
 import importlib.util
 import base64
@@ -16,6 +18,7 @@ import ctypes
 import getpass
 import hashlib
 import io
+import multiprocessing
 import os
 import secrets
 import shutil
@@ -25,7 +28,116 @@ import tempfile
 import threading
 import uuid
 import winsound
+import zlib
 import xml.etree.ElementTree as ET
+from ctypes import wintypes
+
+
+LAUNCHER_MUTEX_NAME = r"Global\GreenPo.AutoChecker.Launcher.89DC12B1"
+LAUNCHER_CONSOLE_TITLE = "AutoChecker | GreenPo"
+_launcher_mutex = None
+
+
+def _try_acquire_launcher_mutex(name: str = LAUNCHER_MUTEX_NAME):
+    """Keep a non-inheritable Windows handle only in the first launcher."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexExW.argtypes = (
+        ctypes.c_void_p, wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+    )
+    kernel32.CreateMutexExW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    ctypes.set_last_error(0)
+    # No thread owns this mutex; its existence is the startup guard.
+    handle = kernel32.CreateMutexExW(None, name, 0, 0x00100000)  # SYNCHRONIZE
+    error = ctypes.get_last_error()
+    if not handle:
+        if error == 5:  # ERROR_ACCESS_DENIED: another Windows user may own it.
+            return None
+        raise ctypes.WinError(error)
+    if error == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        return None
+    return kernel32, handle
+
+
+def _release_launcher_mutex() -> None:
+    global _launcher_mutex
+    if _launcher_mutex is not None:
+        kernel32, handle = _launcher_mutex
+        _launcher_mutex = None
+        kernel32.CloseHandle(handle)
+
+
+def _set_launcher_console_title(kernel32) -> None:
+    kernel32.SetConsoleTitleW.argtypes = (wintypes.LPCWSTR,)
+    kernel32.SetConsoleTitleW.restype = wintypes.BOOL
+    kernel32.SetConsoleTitleW(LAUNCHER_CONSOLE_TITLE)
+
+
+def _activate_running_console() -> None:
+    """Restore the named console if visible, with a taskbar-flash fallback."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    window_callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    class FlashInfo(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.UINT),
+            ("hwnd", wintypes.HWND),
+            ("dwFlags", wintypes.DWORD),
+            ("uCount", wintypes.UINT),
+            ("dwTimeout", wintypes.DWORD),
+        ]
+
+    user32.EnumWindows.argtypes = (window_callback, wintypes.LPARAM)
+    user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+    user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user32.IsIconic.argtypes = (wintypes.HWND,)
+    user32.ShowWindowAsync.argtypes = (wintypes.HWND, ctypes.c_int)
+    user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    user32.FlashWindowEx.argtypes = (ctypes.POINTER(FlashInfo),)
+
+    target = None
+
+    @window_callback
+    def find_console(hwnd, _):
+        nonlocal target
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        window_class = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, window_class, len(window_class))
+        if window_class.value not in {"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"}:
+            return True
+        title = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, title, len(title))
+        if title.value == LAUNCHER_CONSOLE_TITLE or title.value.endswith(
+            f": {LAUNCHER_CONSOLE_TITLE}"
+        ):
+            target = hwnd
+            return False
+        return True
+
+    user32.EnumWindows(find_console, 0)
+    if target is None:
+        return
+    if user32.IsIconic(target):
+        user32.ShowWindowAsync(target, 9)  # SW_RESTORE
+    if not user32.SetForegroundWindow(target):
+        info = FlashInfo(ctypes.sizeof(FlashInfo), target, 0x02, 3, 0)  # FLASHW_TRAY
+        user32.FlashWindowEx(ctypes.byref(info))
+
+
+if __name__ == "__main__":
+    # Spawned multiprocessing workers use __mp_main__ (or freeze_support)
+    # and must not try to acquire the launcher mutex themselves.
+    multiprocessing.freeze_support()
+    _launcher_mutex = _try_acquire_launcher_mutex()
+    if _launcher_mutex is None:
+        _activate_running_console()
+        raise SystemExit(0)
+    atexit.register(_release_launcher_mutex)
+    _set_launcher_console_title(_launcher_mutex[0])
 
 
 PACKAGES_INSTALLED = False
@@ -94,6 +206,7 @@ if PACKAGES_INSTALLED:
         )
     print("* Restarting AutoChecker after package installation")
     os.environ[DEPENDENCY_RESTART_MARKER] = "1"
+    _release_launcher_mutex()
     os.execv(sys.executable, [sys.executable, *sys.argv])
 else:
     os.environ.pop(DEPENDENCY_RESTART_MARKER, None)
@@ -101,13 +214,12 @@ else:
 
 import json
 import math
-import multiprocessing
 import queue
 import re
 import statistics
 import time
 import datetime
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -214,6 +326,10 @@ PRODUCT_COUNT_ENABLED = True
 PHOTO_DELAY = 2.5
 B2B_INDEX_FILENAME = "B2B_Order_Index.txt"
 RETAIL_ORDER_CACHE_SUFFIX = " (Order).json"
+RETAIL_PDF_TRACKING_PATTERN = re.compile(
+    r"(?<!\S)(?:1ZR[^\u2610\s-]*|Z\d{3,})(?=[\u2610\s-]|$)",
+    re.IGNORECASE,
+)
 RETAIL_DELIVERY_ORDER = ("UPS", "Zasilkovna", "Postal")
 RAW_CHANGE_LABEL_PATTERN = re.compile(
     r"^change\s+(#?\d+(?:\s*,\s*#?\d+)*)\.pdf$",
@@ -222,7 +338,7 @@ RAW_CHANGE_LABEL_PATTERN = re.compile(
 OTHER_SLOT_COUNT = 4
 DEFAULT_OTHER_COLOUR = "#ffffff"
 BONUS_COLOUR = "#ff8000"
-CURRENT_VERSION = "3.50"
+CURRENT_VERSION = "3.59"
 LABEL_OCR_STATE_FILE = BASE_DIR / ".pdf_label_ocr_state.json"
 RETAIL_SORT_MODES = ("Standard", "Merch", "Seeds", "Small")
 INVENT_DEPARTMENT = "INVENT"
@@ -1937,12 +2053,24 @@ def upload_display_data(
     cameras: dict[int, int],
     printers: list[str],
     scanners: list[str],
+    active_identity: CheckerIdentity | None = None,
 ) -> None:
-    """Upload menu options, placing the display's last selection first."""
-    last_values = settings.get("DISPLAY", {}).get(
-        display_mac,
-        ["", "", "", "", "", "Standard"],
-    )
+    """Upload menu options, placing the current or last selection first."""
+    if active_identity is not None:
+        last_values = [
+            active_identity.name,
+            active_identity.department,
+            active_identity.camera_number
+            if active_identity.camera_number is not None else "",
+            active_identity.printer_name or "",
+            active_identity.scanner_name or "",
+            active_identity.sort_mode,
+        ]
+    else:
+        last_values = settings.get("DISPLAY", {}).get(
+            display_mac,
+            ["", "", "", "", "", "Standard"],
+        )
     last_values = (
         list(last_values) + ["", "", "", "", "", "Standard"]
     )[:6]
@@ -2041,6 +2169,46 @@ def scanners_available_for_selection(
     ]
 
 
+def worker_cameras_for_selection(
+    cameras: dict[int, int],
+    available_cameras: dict[int, int],
+    identity: CheckerIdentity | None,
+) -> dict[int, int]:
+    """Put a worker's own camera first, followed by unreserved cameras."""
+    result: dict[int, int] = {}
+    if (
+        identity is not None
+        and identity.camera_number is not None
+        and identity.camera_number in cameras
+    ):
+        result[identity.camera_number] = cameras[identity.camera_number]
+    result.update(available_cameras)
+    return result
+
+
+def worker_text_devices_for_selection(
+    devices: list[str] | dict[str, str],
+    available_devices: list[str],
+    selected_device: str | None,
+) -> list[str]:
+    """Put a worker's own detected device first, without exposing reservations."""
+    detected_devices = list(devices)
+    selected_key = selected_device.casefold() if selected_device else ""
+    result: list[str] = []
+    if selected_key:
+        result.extend(
+            device
+            for device in detected_devices
+            if device.casefold() == selected_key
+        )
+    result.extend(
+        device
+        for device in available_devices
+        if device.casefold() != selected_key
+    )
+    return result
+
+
 def refresh_idle_display_data(
     settings: dict,
     cameras: dict[int, int],
@@ -2094,12 +2262,28 @@ def broadcast_display_data(
     )
 
     for display_number, update_queue in worker_update_queues.items():
+        identity = worker_identities.get(display_number)
+        worker_cameras = worker_cameras_for_selection(
+            cameras,
+            available_cameras,
+            identity,
+        )
+        worker_printers = worker_text_devices_for_selection(
+            printers,
+            available_printers,
+            identity.printer_name if identity is not None else None,
+        )
+        worker_scanners = worker_text_devices_for_selection(
+            scanners,
+            available_scanners,
+            identity.scanner_name if identity is not None else None,
+        )
         try:
             update_queue.put_nowait((
                 "uploadData",
-                dict(available_cameras),
-                list(available_printers),
-                list(available_scanners),
+                worker_cameras,
+                worker_printers,
+                worker_scanners,
             ))
         except (OSError, ValueError, queue.Full) as error:
             print(f"XXX Cannot notify AutoChecker {display_number}: {error}")
@@ -2169,6 +2353,60 @@ def broadcast_RETAIL_UP_header(
             )
 
 
+def broadcast_RETAIL_UP_collectors(
+    worker_update_queues: dict[str, multiprocessing.Queue],
+    worker_identities: dict[str, CheckerIdentity],
+    collector_orders: dict[str, list[str]],
+) -> None:
+    """Send the same pending-collector snapshot to every RETAIL_UP worker."""
+    payload = {
+        str(name): tuple(str(order_id) for order_id in order_ids)
+        for name, order_ids in collector_orders.items()
+        if str(name).strip() and order_ids
+    }
+    for display_number, update_queue in worker_update_queues.items():
+        identity = worker_identities.get(display_number)
+        if identity is None or identity.department.upper() != RETAIL_UP_DEPARTMENT:
+            continue
+        try:
+            update_queue.put_nowait(("retail_up_collectors", payload))
+        except (OSError, ValueError, queue.Full) as error:
+            print(
+                f"XXX Cannot refresh collector names on AutoChecker "
+                f"{display_number}: {error}"
+            )
+
+
+def refresh_RETAIL_UP_collector_state(
+    launcher_worker: dict | None,
+    current: dict[str, list[str]],
+    worker_update_queues: dict[str, multiprocessing.Queue],
+    worker_identities: dict[str, CheckerIdentity],
+    *,
+    preferred_order_id: str | None = None,
+    force: bool = False,
+) -> dict[str, list[str]]:
+    """Reconcile the live completion order and broadcast it when it changes."""
+    if launcher_worker is None:
+        return current
+    try:
+        refreshed = RETAIL_UP_pending_collector_orders(
+            launcher_worker,
+            current=current,
+            preferred_order_id=preferred_order_id,
+        )
+    except Exception as error:
+        print(f"XXX Cannot refresh pending collector names: {error}")
+        return current
+    if force or refreshed != current:
+        broadcast_RETAIL_UP_collectors(
+            worker_update_queues,
+            worker_identities,
+            refreshed,
+        )
+    return refreshed
+
+
 def parse_command(line: str) -> tuple[str, CheckerIdentity] | None:
     """Parse one Start or Stop line; reject malformed data."""
     match = re.fullmatch(
@@ -2211,34 +2449,6 @@ def parse_command(line: str) -> tuple[str, CheckerIdentity] | None:
         return None
 
     return action, identity
-
-
-def stop_matches_identity(
-    stop_identity: CheckerIdentity,
-    running_identity: CheckerIdentity,
-) -> bool:
-    """Match legacy Stop commands and optional printer/scanner fields."""
-    return (
-        stop_identity.name == running_identity.name
-        and stop_identity.department == running_identity.department
-        and stop_identity.camera_number == running_identity.camera_number
-        and (
-            stop_identity.printer_name is None
-            or (
-                running_identity.printer_name is not None
-                and stop_identity.printer_name.casefold()
-                == running_identity.printer_name.casefold()
-            )
-        )
-        and (
-            stop_identity.scanner_name is None
-            or (
-                running_identity.scanner_name is not None
-                and stop_identity.scanner_name.casefold()
-                == running_identity.scanner_name.casefold()
-            )
-        )
-    )
 
 
 def department_paths(department: str) -> tuple[Path, Path]:
@@ -2678,10 +2888,13 @@ def send(display: serial.Serial, message: str) -> None:
         # Keep a leading # intact, but remove # embedded in product names.
         display_line = re.sub(r"(?<!^)#", "", line)
         coloured_lines.append(f"{tag} {display_line}")
-    packet = "<BEGIN>\n" + "\n".join(coloured_lines) + "\n<END>\n"
+    payload = ("\n".join(coloured_lines) + "\n").encode("utf-8")
     try:
-        display.write(packet.encode("utf-8"))
-        display.flush()
+        if isinstance(display, DisplaySerialConnection):
+            display.send_text_packet(payload)
+        else:
+            display.write(b"<BEGIN>\n" + payload + b"<END>\n")
+            display.flush()
     except (serial.SerialException, OSError) as error:
         print(f"XXX Display write error: {error}")
 
@@ -3062,24 +3275,41 @@ def launcher_order_part_numbers(worker: dict) -> set[int]:
     directories.extend(Path(path) for path in worker.get("DOWNLOAD_DIRECTORIES", []))
     return {
         part_number
-        for source_date, part_number, _path in _available_order_pdfs(directories)
+        for source_date, part_number, *_paths in _available_RETAIL_order_sources(directories)
         if source_date == datetime.date.today()
     }
 
 
-def launcher_current_label_paths(worker: dict) -> tuple[Path, Path | None]:
-    """Return local and optional shared Label paths for the newest order Part."""
-    parts = launcher_order_part_numbers(worker)
-    if not parts:
-        raise FileNotFoundError("Today's order PDF was not found")
-    filename = (
-        f"{datetime.date.today():%d.%m.%Y} Part {max(parts)} (Label).pdf"
-    )
-    local_path = launcher_local_downloads(worker) / filename
-    shared_path = None
+def launcher_label_drafts(downloads: Path) -> Path:
+    return downloads / ".AutoChecker_Label_Drafts"
+
+
+def remember_launcher_label_part(downloads: Path, order_filename: str) -> None:
+    drafts = launcher_label_drafts(downloads)
+    drafts.mkdir(exist_ok=True)
+    # The raw downloads lock serializes this with qwe/qwez selection.
+    (drafts / "current_order_part.txt").write_text(order_filename, encoding="utf-8")
+
+
+def launcher_current_label_paths(worker: dict) -> tuple[Path, Path]:
+    """Keep unfinished qwe/qwez PDFs out of the published Downloads list."""
+    downloads = launcher_local_downloads(worker)
+    drafts = launcher_label_drafts(downloads)
+    today = f"{datetime.date.today():%d.%m.%Y}"
+    current_part = ""
     if worker.get("SUPPORT"):
-        shared_path = Path(worker["DOWNLOAD_DIRECTORIES"][0]) / filename
-    return local_path, shared_path
+        try:
+            current_part = (drafts / "current_order_part.txt").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            pass
+    if not re.fullmatch(rf"{re.escape(today)} Part [1-9]\d*\.pdf", current_part):
+        parts = launcher_order_part_numbers(worker)
+        if not parts:
+            raise FileNotFoundError("Today's order PDF was not found")
+        current_part = f"{today} Part {max(parts)}.pdf"
+    filename = f"{Path(current_part).stem} (Label).pdf"
+    drafts.mkdir(exist_ok=True)
+    return drafts / filename, downloads / filename
 
 
 def copy_file_atomically(source: Path, destination: Path) -> None:
@@ -3113,7 +3343,10 @@ def contains_ups_access_point(text: str) -> bool:
     spellings = ("ups access point", "ups acces point")
     return any(
         spelling in normalized
-        or fuzz.partial_ratio(spelling, normalized) >= 90
+        or (
+            len(normalized) >= len(spelling) - 1
+            and fuzz.partial_ratio(spelling, normalized) >= 90
+        )
         for spelling in spellings
     )
 
@@ -3157,26 +3390,36 @@ def play_launcher_sound(name: str) -> None:
 
 
 def notify_ups_access_points(pdf_path: Path) -> list[str]:
-    """Report and sound every unique UPS Access Point order in one PDF."""
+    """Report and sound only UPS Access Point orders with a tracking number."""
     import pdfplumber
 
     pattern = re.compile(
-        r"(?m)^(#\d+)(?=[^#]*☐).*?type( STEALTH)?\s*\n(.*?)\s*☐"
-        r".*?(UPS|Zasilkovna|Postal)(.*?)(?=^#\d+|\Z)",
-        re.DOTALL,
+        r"^(#\d+).*?type(?: STEALTH)?\s*\n.*?\s*☐"
+        r".*?((?:UPS|Zasilkovna|Postal).*)",
+        re.DOTALL | re.IGNORECASE,
     )
     detected = []
     seen = set()
     with pdfplumber.open(pdf_path) as pdf:
-        for page in pdf.pages:
-            text = page.extract_text() or ""
-            for order_id, _stealth, _name, _delivery, tail in pattern.findall(text):
-                if order_id in seen or not contains_ups_access_point(tail):
-                    continue
-                seen.add(order_id)
-                detected.append(order_id)
-                print(f"! UPS Access Point detected for order {order_id}")
-                play_launcher_sound("ups")
+        text = "\n".join(
+            (page.extract_text() or "").replace("\r", "\n")
+            for page in pdf.pages
+        )
+    # Split before checking tracking so a neighbouring order cannot qualify this one.
+    for block in re.split(r"(?m)(?=^(?![^\n]*→)#\d+)", text):
+        order = pattern.match(block)
+        if not order:
+            continue
+        order_id, delivery_text = order.groups()
+        if order_id in seen or not contains_ups_access_point(delivery_text):
+            continue
+        tracking = RETAIL_PDF_TRACKING_PATTERN.search(block)
+        if tracking is None or RETAIL_delivery_from_tracking_number(tracking[0]) == "Postal":
+            continue
+        seen.add(order_id)
+        detected.append(order_id)
+        print(f"! UPS Access Point detected for order {order_id}")
+        play_launcher_sound("ups")
     return detected
 
 
@@ -3194,36 +3437,6 @@ def extract_RETAIL_pdf_order_ids(pdf_path: Path) -> list[str]:
                     seen.add(order_id)
                     result.append(order_id)
     return result
-
-
-def queue_or_copy_order_pdf_to_main(worker: dict, source: Path) -> None:
-    """Send an Admin-style PDF to main Downloads in support mode."""
-    if not worker.get("SUPPORT"):
-        return
-    destination = Path(worker["DOWNLOAD_DIRECTORIES"][0]) / source.name
-    try:
-        copy_file_atomically(source, destination)
-        worker.setdefault("PENDING_MAIN_PDFS", {}).pop(str(source), None)
-        print(f"* PDF sent to main computer: {destination}")
-    except Exception as error:
-        worker.setdefault("PENDING_MAIN_PDFS", {})[str(source)] = str(destination)
-        print(f"XXX Cannot send {source.name} to main computer: {error}")
-
-
-def retry_pending_main_pdfs(worker: dict) -> None:
-    for source_text, destination_text in list(
-        worker.setdefault("PENDING_MAIN_PDFS", {}).items()
-    ):
-        source = Path(source_text)
-        try:
-            if not source.is_file():
-                raise FileNotFoundError(source)
-            copy_file_atomically(source, Path(destination_text))
-            del worker["PENDING_MAIN_PDFS"][source_text]
-            print(f"* Pending PDF sent to main computer: {source.name}")
-        except Exception:
-            # Keep it queued. The periodic launcher pass will try again.
-            continue
 
 
 def mark_launcher_change_pdf_stable(
@@ -3248,12 +3461,15 @@ def mark_launcher_change_pdf_stable(
     )
 
 
-def process_pending_admin_download_files(worker: dict) -> bool:
+def process_pending_admin_download_files(
+    worker: dict,
+    network_client: AutoCheckerNetworkClient | None = None,
+) -> bool:
     """Process Admin-style raw PDF downloads without filesystem events."""
     downloads = launcher_local_downloads(worker)
-    retry_pending_main_pdfs(worker)
     processed_any = False
     failures = worker.setdefault("RAW_DOWNLOAD_FAILURES", {})
+    support = worker.get("SUPPORT")
 
     candidates: list[tuple[Path, str, list[str]]] = [
         (downloads / "mpdf.pdf", "orders", []),
@@ -3300,26 +3516,35 @@ def process_pending_admin_download_files(worker: dict) -> bool:
                 if not source.is_file():
                     continue
                 if source_kind == "orders":
-                    naming_directory = (
-                        Path(worker["DOWNLOAD_DIRECTORIES"][0])
-                        if worker.get("SUPPORT")
-                        else downloads
-                    )
-                    naming_lock = naming_directory / ".AutoChecker_orders.lock"
-                    with portalocker.Lock(
-                        str(naming_lock), mode="a+", encoding="utf-8", timeout=30
-                    ):
-                        part_number = max(
-                            launcher_order_part_numbers(worker), default=0
-                        ) + 1
-                        destination = downloads / (
-                            f"{datetime.date.today():%d.%m.%Y} "
-                            f"Part {part_number}.pdf"
-                        )
+                    if support:
+                        if network_client is None:
+                            continue
+                        result = network_client.upload_file(source, worker["NAME"])
+                        filename = str(result.get("filename", ""))
+                        if not re.fullmatch(r"\d{2}\.\d{2}\.\d{4} Part [1-9]\d*\.pdf", filename):
+                            raise ValueError("Main AutoChecker did not assign a Part")
+                        destination = downloads / filename
+                        if destination.exists():
+                            # The HTTP download may already have created this
+                            # name, or another local PDF may still own it.
+                            submitted = (
+                                downloads / ".AutoChecker_file_sync" / "Submitted"
+                                / uuid.uuid4().hex
+                            )
+                            submitted.mkdir(parents=True, exist_ok=True)
+                            destination = submitted / filename
                         os.replace(source, destination)
-                        # Publish the reserved Part name before another
-                        # support launcher can choose the same number.
-                        queue_or_copy_order_pdf_to_main(worker, destination)
+                        print(f"* Order PDF sent to main: {filename}")
+                        remember_launcher_label_part(downloads, filename)
+                    else:
+                        naming_lock = downloads / ".AutoChecker_orders.lock"
+                        with portalocker.Lock(
+                            str(naming_lock), mode="a+", encoding="utf-8", timeout=30
+                        ):
+                            part_number = max(launcher_order_part_numbers(worker), default=0) + 1
+                            filename = f"{datetime.date.today():%d.%m.%Y} Part {part_number}.pdf"
+                            destination = downloads / filename
+                            os.replace(source, destination)
                     print(f"* Order PDF renamed: {destination.name}")
                     notify_ups_access_points(destination)
                 elif source_kind == "change_order":
@@ -3336,15 +3561,8 @@ def process_pending_admin_download_files(worker: dict) -> bool:
                     os.replace(source, destination)
                     print(f"* Change Order PDF renamed: {destination.name}")
                     report_launcher_order_progress(worker, order_ids)
-                    queue_or_copy_order_pdf_to_main(worker, destination)
-                    monitor_path = (
-                        Path(worker["DOWNLOAD_DIRECTORIES"][0])
-                        / destination.name
-                        if worker.get("SUPPORT")
-                        else destination
-                    )
                     mark_launcher_change_pdf_stable(
-                        worker, monitor_path, label=False
+                        worker, destination, label=False
                     )
                 elif source_kind == "change_label":
                     destination = downloads / (
@@ -3356,49 +3574,39 @@ def process_pending_admin_download_files(worker: dict) -> bool:
                     report_launcher_order_progress(
                         worker, filename_order_ids
                     )
-                    queue_or_copy_order_pdf_to_main(worker, destination)
-                    monitor_path = (
-                        Path(worker["DOWNLOAD_DIRECTORIES"][0])
-                        / destination.name
-                        if worker.get("SUPPORT")
-                        else destination
-                    )
                     mark_launcher_change_pdf_stable(
-                        worker, monitor_path, label=True
-                    )
-                elif source_kind == "labels":
-                    destination, _shared = launcher_current_label_paths(worker)
-                    os.replace(source, destination)
-                    print(f"* Label PDF renamed: {destination.name}")
-                    print(
-                        "* Sending is waiting for command: send part "
-                        f"{destination.stem.split(' Part ')[-1].split(' ')[0]}"
+                        worker, destination, label=True
                     )
                 else:
-                    destination, shared = launcher_current_label_paths(worker)
-                    if not destination.is_file() and shared is not None and shared.is_file():
-                        copy_file_atomically(shared, destination)
-                    if not destination.is_file():
-                        raise FileNotFoundError(
-                            "Current Label PDF was not found; download qwe.pdf first"
-                        )
-                    temporary = destination.with_name(
-                        f".{destination.stem}.merging.pdf"
-                    )
-                    writer = PdfWriter()
-                    try:
-                        for pdf_source in (destination, source):
-                            reader = read_pdf_without_leading_junk(pdf_source)
-                            for page in reader.pages:
-                                writer.add_page(page)
-                        with temporary.open("wb") as output:
-                            writer.write(output)
-                        os.replace(temporary, destination)
-                        source.unlink()
-                    finally:
-                        writer.close()
-                        temporary.unlink(missing_ok=True)
-                    print(f"* Label fragment appended: {destination.name}")
+                    if (downloads / "mpdf.pdf").is_file():
+                        continue  # Wait until the new order has its Part number.
+                    destination, published = launcher_current_label_paths(worker)
+                    if source_kind == "labels":
+                        os.replace(source, destination)
+                        print(f"* Label draft ready: {destination.name}")
+                    else:
+                        if (downloads / "qwe.pdf").is_file():
+                            continue  # Do not merge against an older label.
+                        base = destination if destination.is_file() else published
+                        if not base.is_file():
+                            raise FileNotFoundError(
+                                "Current Label PDF was not found; download qwe.pdf first"
+                            )
+                        temporary = destination.with_name(f".{destination.stem}.merging.pdf")
+                        writer = PdfWriter()
+                        try:
+                            for pdf_source in (base, source):
+                                reader = read_pdf_without_leading_junk(pdf_source)
+                                for page in reader.pages:
+                                    writer.add_page(page)
+                            with temporary.open("wb") as output:
+                                writer.write(output)
+                            os.replace(temporary, destination)
+                            source.unlink()
+                        finally:
+                            writer.close()
+                            temporary.unlink(missing_ok=True)
+                        print(f"* Label fragment appended: {destination.name}")
                     print(
                         "* Sending is waiting for command: send part "
                         f"{destination.stem.split(' Part ')[-1].split(' ')[0]}"
@@ -4096,6 +4304,61 @@ def RETAIL_UP_is_product_item(name: str, settings: dict) -> bool:
     return product_base_name(name, settings).casefold() in product_names
 
 
+def RETAIL_UP_order_items(
+    worker: dict,
+    order_id: str,
+    settings: dict,
+) -> list[tuple[str, int]]:
+    """Load one order from a PDF-backed or JSON-only RETAIL part."""
+    normalized_order = f"#{order_id.strip().lstrip('#')}"
+    for (
+        _source_date,
+        _part,
+        canonical_pdf,
+        pdf_path,
+        cache_path,
+    ) in reversed(
+        _available_RETAIL_order_sources(worker.get("DOWNLOAD_DIRECTORIES"))
+    ):
+        try:
+            if cache_path is not None and cache_path.is_file():
+                try:
+                    orders, _metadata = load_RETAIL_order_cache_file(cache_path)
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    if pdf_path is None or not pdf_path.is_file():
+                        raise
+                    orders, _metadata = load_or_create_RETAIL_order_cache(
+                        canonical_pdf,
+                        settings,
+                    )
+            elif pdf_path is not None and pdf_path.is_file():
+                orders, _metadata = load_or_create_RETAIL_order_cache(
+                    canonical_pdf,
+                    settings,
+                )
+            else:
+                continue
+        except Exception as error:
+            source_name = (
+                cache_path.name
+                if cache_path is not None
+                else canonical_pdf.name
+            )
+            Printer(f"XXX Cannot load {source_name} for RETAIL_UP: {error}")
+            continue
+        matched_order = next(
+            (
+                items
+                for stored_order, items in orders.items()
+                if stored_order.lstrip("#") == normalized_order.lstrip("#")
+            ),
+            None,
+        )
+        if matched_order is not None:
+            return list(matched_order)
+    raise LookupError(f"Order data for packing checks not found: {normalized_order}")
+
+
 def RETAIL_UP_check_lines(
     worker: dict,
     order_id: str,
@@ -4104,48 +4367,92 @@ def RETAIL_UP_check_lines(
     """Return non-PRODUCTS warnings except Bonus and UNCHECK matches."""
     fragments = RETAIL_uncheck_fragments(settings)
     fragment_keys = [fragment.casefold() for fragment in fragments]
-    for pdf_date, _part, pdf_path in reversed(
-        _available_order_pdfs(worker.get("DOWNLOAD_DIRECTORIES"))
-    ):
-        try:
-            orders, _metadata = load_or_create_RETAIL_order_cache(
-                pdf_path, settings
-            )
-        except Exception as error:
-            Printer(f"XXX Cannot load {pdf_path.name} for UNCHECK: {error}")
+    try:
+        matched_order = RETAIL_UP_order_items(worker, order_id, settings)
+    except LookupError as error:
+        Printer(f"? {error}")
+        return []
+    result = []
+    for name, quantity in matched_order:
+        if is_bonus_item(name):
             continue
-        matched_order = next(
-            (
-                items
-                for stored_order, items in orders.items()
-                if stored_order.lstrip("#") == order_id.lstrip("#")
-            ),
-            None,
+        if any(fragment in name.casefold() for fragment in fragment_keys):
+            continue
+        is_product = RETAIL_UP_is_product_item(name, settings)
+        if is_product:
+            continue
+        display_name = (
+            name
+            if has_barcode_for_item(name, settings)
+            else display_unknown_item_name(name)
         )
-        if matched_order is None:
-            continue
-        result = []
-        for name, quantity in matched_order:
-            if is_bonus_item(name):
-                continue
-            if any(fragment in name.casefold() for fragment in fragment_keys):
-                continue
-            is_product = RETAIL_UP_is_product_item(name, settings)
-            if is_product:
-                continue
-            display_name = (
-                name
-                if has_barcode_for_item(name, settings)
-                else display_unknown_item_name(name)
-            )
-            line = f"{quantity} {display_name}"
-            # Every position outside PRODUCTS is a packing warning, including
-            # Merch and completely unknown items. An explicit tag keeps it
-            # yellow even if OTHER colour rules contain a matching fragment.
-            result.append(f"#ffff00 {line}")
-        return result
-    Printer(f"? Order data for packing checks not found: {order_id}")
-    return []
+        line = f"{quantity} {display_name}"
+        # Every position outside PRODUCTS is a packing warning, including
+        # Merch and completely unknown items. An explicit tag keeps it
+        # yellow even if OTHER colour rules contain a matching fragment.
+        result.append(f"#ffff00 {line}")
+    return result
+
+
+def RETAIL_UP_full_order_lines(
+    worker: dict,
+    order_id: str,
+    settings: dict,
+) -> list[str]:
+    """Return every order row for the on-demand RETAIL_UP manual check."""
+    items = RETAIL_UP_order_items(worker, order_id, settings)
+    result = []
+    for name, quantity in items:
+        display_name = (
+            name
+            if has_barcode_for_item(name, settings)
+            else display_unknown_item_name(name)
+        )
+        result.append(f"#ffff00 {quantity} {display_name}")
+    return result
+
+
+def send_RETAIL_UP_collector_names(worker: dict) -> str:
+    """Populate the display's collector dropdown using the raw CN packet."""
+    collector_orders = worker.get("RETAIL_UP_COLLECTOR_ORDERS", {})
+    names = (
+        [
+            str(name).strip()
+            for name, orders in collector_orders.items()
+            if str(name).strip() and orders
+        ]
+        if isinstance(collector_orders, dict)
+        else []
+    )
+    packet = f"<CN>{','.join(names)}<>\n"
+    try:
+        worker["DISPLAY"].write(packet.encode("utf-8"))
+        worker["DISPLAY"].flush()
+    except (serial.SerialException, OSError) as error:
+        print(f"XXX Cannot upload collector names to display: {error}")
+    return packet
+
+
+def show_RETAIL_UP_current_order(worker: dict, settings: dict) -> bool:
+    """Replace warning-only rows with the complete current order contents."""
+    order_id = str(worker.get("RETAIL_UP_CURRENT_ORDER", "")).strip()
+    if not order_id:
+        send_RETAIL_UP_display_state(worker, ("XXX No RETAIL_UP order selected",))
+        return False
+    try:
+        order_lines = RETAIL_UP_full_order_lines(worker, order_id, settings)
+    except Exception as error:
+        send_RETAIL_UP_display_state(worker, (f"XXX {error}",))
+        return False
+
+    remembered_tail = worker.get("RETAIL_UP_LAST_TAIL", [])
+    status_line = (
+        str(remembered_tail[0])
+        if isinstance(remembered_tail, list) and remembered_tail
+        else f"? Order {order_id.lstrip('#')}"
+    )
+    send_RETAIL_UP_display_state(worker, (status_line, *order_lines))
+    return True
 
 
 def normalize_RETAIL_UP_tracking_number(tracking_number: str) -> str:
@@ -4983,11 +5290,24 @@ def submit_RETAIL_UP_label(
     return status_message, physically_printed
 
 
-def repeat_last_printed_label(worker: dict) -> str:
-    """Repeat this child process's most recent successful print job."""
+def repeat_last_printed_label(
+    worker: dict,
+    active_order_id: str | None = None,
+) -> str:
+    """Repeat the active RETAIL order label or the process's last print job."""
     printer_name = str(worker.get("PRINTER", "")).strip()
     if not printer_name:
         raise ValueError("Printer is not selected")
+
+    if str(worker.get("DEPARTMENT", "")).upper() == "RETAIL":
+        order_id = str(active_order_id or "").strip()
+        if not order_id:
+            raise LookupError("No active RETAIL order selected")
+        job_id = print_RETAIL_order_label(worker, order_id)
+        return (
+            f"* Order label repeated {order_id.lstrip('#')} | Job {job_id}"
+        )
+
     last_label = worker.get("LAST_PRINTED_LABEL")
     if not isinstance(last_label, dict):
         raise LookupError("No label has been printed in this process")
@@ -5040,6 +5360,7 @@ def process_RETAIL_UP_scan(
     parenthesize_print_name: bool = False,
 ) -> bool:
     """Validate an order, print its label and show non-PRODUCTS warnings."""
+    worker.pop("RETAIL_UP_CURRENT_ORDER", None)
     check_lines = []
     try:
         if worker.get("SUPPORT"):
@@ -5055,6 +5376,7 @@ def process_RETAIL_UP_scan(
             parenthesize_print_name=parenthesize_print_name,
         )
         check_lines = RETAIL_UP_check_lines(worker, order_id, settings)
+        worker["RETAIL_UP_CURRENT_ORDER"] = f"#{order_id.strip().lstrip('#')}"
         success = True
     except Exception as error:
         status_message = f"XXX {error}"
@@ -5160,6 +5482,89 @@ def process_RETAIL_UP_label_range(
         worker,
         (result_line, *status_lines),
     )
+    return processed_count
+
+
+def process_RETAIL_UP_collector_labels(
+    worker: dict,
+    settings: dict,
+    collector_name: str,
+) -> int:
+    """Print and pack every still-pending order from one assembler."""
+    requested_name = re.sub(r"\s+", " ", collector_name).strip()
+    if not requested_name:
+        send_RETAIL_UP_display_state(worker, ("XXX Collector name is empty",))
+        return 0
+
+    try:
+        if worker.get("SUPPORT"):
+            network_client = worker.get("NETWORK_CLIENT")
+            if network_client is None:
+                raise NetworkUnavailableError("Main AutoChecker is unavailable")
+            synchronize_support_http_data(network_client, sync_catalogs=False)
+            worker["SUPPORT_OFFLINE"] = False
+
+        current = worker.get("RETAIL_UP_COLLECTOR_ORDERS", {})
+        refreshed = RETAIL_UP_pending_collector_orders(
+            worker,
+            current=current if isinstance(current, dict) else None,
+        )
+        worker["RETAIL_UP_COLLECTOR_ORDERS"] = refreshed
+        matched_name = next(
+            (
+                name
+                for name in refreshed
+                if name.casefold() == requested_name.casefold()
+            ),
+            None,
+        )
+        if matched_name is None:
+            raise LookupError(
+                f"No orders ready for packing from {requested_name}"
+            )
+        order_ids = list(refreshed[matched_name])
+    except Exception as error:
+        send_RETAIL_UP_display_state(worker, (f"XXX {error}",))
+        return 0
+
+    processed_count = 0
+    printed_count = 0
+    status_lines = []
+    last_processed_order = None
+    for order_id in order_ids:
+        try:
+            ready_line = RETAIL_UP_ready_statistics_line(worker, order_id)
+            if retail_stat_packing_name(ready_line) is not None:
+                continue
+            status_message, physically_printed = submit_RETAIL_UP_label(
+                worker,
+                settings,
+                order_id,
+            )
+            processed_count += 1
+            printed_count += int(physically_printed)
+            last_processed_order = order_id
+            if status_message.startswith("XXX"):
+                status_lines.append(
+                    f"XXX {order_id}: {status_message[3:].strip()}"
+                )
+        except Exception as error:
+            status_lines.append(f"XXX {order_id}: {error}")
+
+    worker["RETAIL_UP_COLLECTOR_ORDERS"] = RETAIL_UP_pending_collector_orders(
+        worker,
+        current=worker.get("RETAIL_UP_COLLECTOR_ORDERS", {}),
+    )
+    send_RETAIL_UP_collector_names(worker)
+    if last_processed_order is not None:
+        worker["RETAIL_UP_CURRENT_ORDER"] = last_processed_order
+
+    result_line = (
+        f"+ {matched_name}: packed {processed_count}, labels {printed_count}"
+        if processed_count
+        else f"XXX No available orders from {matched_name}"
+    )
+    send_RETAIL_UP_display_state(worker, (result_line, *status_lines))
     return processed_count
 
 
@@ -5793,6 +6198,85 @@ def retail_stat_packing_name(text: str) -> str | None:
     return RETAIL_UP_printed_name(retail_stat_packing_suffix(text))
 
 
+def retail_stat_assembler_name(text: str) -> str | None:
+    """Return the live assembler name preceding the completion marker."""
+    effective = retail_stat_effective_suffix(text)
+    completion = re.search(
+        r"(?<!\S)(?:\(\+\)|\+)(?=\s|$)",
+        effective,
+    )
+    if completion is None:
+        return None
+    candidate = effective[:completion.start()]
+    candidate = re.sub(
+        r"(?<!\S)Cancelled(?=\s|$)",
+        "",
+        candidate,
+        flags=re.IGNORECASE,
+    ).strip()
+    return candidate or None
+
+
+def RETAIL_UP_pending_collector_orders_from_lines(
+    lines: list[str],
+) -> dict[str, list[str]]:
+    """Group assembled but unpacked orders by assembler in file order."""
+    result: dict[str, list[str]] = {}
+    for line in lines:
+        order_id = retail_order_id_from_stat_line(line)
+        if order_id is None or retail_stat_is_cancelled(line):
+            continue
+        if retail_stat_packing_name(line) is not None:
+            continue
+        assembler = retail_stat_assembler_name(line)
+        if assembler is None:
+            continue
+        orders = result.setdefault(assembler, [])
+        if order_id not in orders:
+            orders.append(order_id)
+    return result
+
+
+def RETAIL_UP_pending_collector_orders(
+    worker: dict,
+    *,
+    current: dict[str, list[str]] | None = None,
+    preferred_order_id: str | None = None,
+) -> dict[str, list[str]]:
+    """Preserve live completion order and reconcile it with locked statistics."""
+    stat_file = retail_statistics_file(worker)
+    discovered = (
+        RETAIL_UP_pending_collector_orders_from_lines(read_stat_lines(stat_file))
+        if stat_file.is_file()
+        else {}
+    )
+    current = current if isinstance(current, dict) else {}
+    normalized_preferred = (
+        f"#{preferred_order_id.strip().lstrip('#')}"
+        if preferred_order_id and preferred_order_id.strip()
+        else None
+    )
+
+    result: dict[str, list[str]] = {}
+    # Existing keys retain their live insertion order. New/restored keys follow
+    # the ordinary statistics order, which is also the restart fallback.
+    ordered_names = [name for name in current if name in discovered]
+    ordered_names.extend(name for name in discovered if name not in current)
+    for name in ordered_names:
+        pending = discovered[name]
+        ordered = [
+            order_id
+            for order_id in current.get(name, [])
+            if order_id in pending and order_id != normalized_preferred
+        ]
+        if normalized_preferred in pending:
+            ordered.append(normalized_preferred)
+        ordered.extend(order_id for order_id in pending if order_id not in ordered)
+        if ordered:
+            result[name] = ordered
+    return result
+
+
 def retail_stat_metadata_values(metadata: dict) -> tuple[str, str]:
     tracking_number = re.sub(
         r"\s+", " ", str(metadata.get("tracking_number", ""))
@@ -6400,10 +6884,7 @@ def parse_RETAIL_pdf_document(
             )
     text = "\n".join(page_texts)
 
-    tracking_pattern = re.compile(
-        r"(?<!\S)(?:1ZR[^\u2610\s-]*|Z\d{3,})(?=[\u2610\s-]|$)",
-        re.IGNORECASE,
-    )
+    tracking_pattern = RETAIL_PDF_TRACKING_PATTERN
     metadata_pattern = re.compile(
         r"^(?![^\n]*→)(#\d+)(?=[^#]*\u2610)"
         r".*?type( STEALTH)?"
@@ -6556,7 +7037,7 @@ def RETAIL_order_cache_needs_destination(document: object) -> bool:
 def warn_RETAIL_orders_without_tracking(
     metadata_by_order: dict[str, dict],
 ) -> list[str]:
-    """Sound and report UPS/Packeta orders missing their tracking number."""
+    """Report UPS/Packeta orders missing tracking without playing a sound."""
     missing_orders = [
         order_id
         for order_id, metadata in metadata_by_order.items()
@@ -6569,7 +7050,6 @@ def warn_RETAIL_orders_without_tracking(
     if not missing_orders:
         return []
 
-    play_launcher_sound("ups")
     for order_id in missing_orders:
         delivery = normalize_RETAIL_delivery(
             metadata_by_order[order_id].get("delivery", "")
@@ -9054,8 +9534,13 @@ def get_order_status(worker: dict, order_id: str) -> str:
     return "not_found"
 
 
-def claim_RETAIL_order(worker: dict, order_id: str) -> str:
-    """Atomically claim one free RETAIL order across local/SMB workers."""
+def claim_RETAIL_order(
+    worker: dict,
+    order_id: str,
+    *,
+    allow_assigned: bool = False,
+) -> str:
+    """Claim a free order, or resume an unfinished one on a manual scan."""
     stat_file = statistics_file(worker)
     with _locked_statistics_file(stat_file) as file:
         file.seek(0)
@@ -9074,17 +9559,23 @@ def claim_RETAIL_order(worker: dict, order_id: str) -> str:
                 return "cancelled"
             if "+" in status_suffix:
                 return "completed"
-            if not status_suffix:
-                lines[index] = f"{raw_text} {worker['NAME']}\n"
-                file.seek(0)
-                file.truncate()
-                file.writelines(lines)
-                file.flush()
-                mirror_statistics_lines(worker, stat_file, lines)
-                return "claimed"
-            if status_suffix == worker["NAME"]:
-                return "active"
-            return "assigned"
+            name = worker["NAME"]
+            if status_suffix:
+                if status_suffix == name:
+                    return "active"
+                if not allow_assigned:
+                    return "assigned"
+                # Match local manual scans: keep the previous name and
+                # record the current collector only if not already listed.
+                if re.search(rf"(?<!\S){re.escape(name)}(?=\s|$)", status_suffix):
+                    return "active"
+            lines[index] = f"{raw_text} {name}\n"
+            file.seek(0)
+            file.truncate()
+            file.writelines(lines)
+            file.flush()
+            mirror_statistics_lines(worker, stat_file, lines)
+            return "claimed"
     return "not_found"
 
 
@@ -9331,6 +9822,24 @@ def notify_RETAIL_order_claimed(worker: dict, order_id: str) -> None:
         ))
     except (OSError, ValueError, queue.Full) as error:
         print(f"XXX Cannot broadcast claimed order {order_id}: {error}")
+
+
+def notify_RETAIL_UP_collectors_changed(
+    worker: dict,
+    order_id: str | None = None,
+) -> None:
+    """Ask this computer's launcher to reconcile all RETAIL_UP dropdowns."""
+    request_queue = worker.get("LAUNCHER_REQUEST_QUEUE")
+    if request_queue is None:
+        return
+    try:
+        request_queue.put_nowait((
+            "retail_up_collectors_changed",
+            worker.get("DISPLAY_NUMBER", ""),
+            str(order_id or ""),
+        ))
+    except (OSError, ValueError, queue.Full) as error:
+        print(f"XXX Cannot broadcast pending collector changes: {error}")
 
 
 def free_RETAIL_order_ids_for_sort(
@@ -9903,7 +10412,10 @@ def save_photo(
                 saved = True
     Printer(message)
     send(worker["DISPLAY"], message)
-    return saved, saved and number == 1
+    first_photo = saved and number == 1
+    if first_photo and worker.get("DEPARTMENT", "").upper() == "RETAIL":
+        notify_RETAIL_UP_collectors_changed(worker, order_id)
+    return saved, first_photo
 
 
 def process_INVENT_scan(worker: dict, config: dict, code: str) -> bool:
@@ -10383,7 +10895,7 @@ def main(identity: CheckerIdentity, camera_id: int | None, focus: int | float | 
          display_reset_event: multiprocessing.Event,
          display_disconnect_event: multiprocessing.Event,
          label_ocr_running_event: multiprocessing.Event) -> None:
-    """Run one checker and own its COM port until its matching Stop command."""
+    """Run one checker until its display requests a stop or the worker exits."""
     cap = None
     display = None
     external_scanner = None
@@ -10516,6 +11028,15 @@ def main(identity: CheckerIdentity, camera_id: int | None, focus: int | float | 
             orders = {}
         if department == "RETAIL":
             sync_RETAIL_sort_queues(worker, orders, config, reset=True)
+        elif department == RETAIL_UP_DEPARTMENT:
+            try:
+                worker["RETAIL_UP_COLLECTOR_ORDERS"] = (
+                    RETAIL_UP_pending_collector_orders(worker)
+                )
+            except Exception as error:
+                worker["RETAIL_UP_COLLECTOR_ORDERS"] = {}
+                print(f"XXX Cannot restore pending collector names: {error}")
+            send_RETAIL_UP_collector_names(worker)
         current_order = None
         counts = defaultdict(int)
         extras = defaultdict(int)
@@ -10599,6 +11120,17 @@ def main(identity: CheckerIdentity, camera_id: int | None, focus: int | float | 
                                     )
                         elif update_message[0] == "retail_up_header":
                             retail_up_header_requested = True
+                        elif (
+                            update_message[0] == "retail_up_collectors"
+                            and len(update_message) >= 2
+                            and isinstance(update_message[1], dict)
+                        ):
+                            worker["RETAIL_UP_COLLECTOR_ORDERS"] = {
+                                str(name): [str(order_id) for order_id in order_ids]
+                                for name, order_ids in update_message[1].items()
+                                if str(name).strip() and order_ids
+                            }
+                            send_RETAIL_UP_collector_names(worker)
                 except queue.Empty:
                     break
 
@@ -10628,6 +11160,7 @@ def main(identity: CheckerIdentity, camera_id: int | None, focus: int | float | 
                         cameras,
                         printers,
                         scanners,
+                        active_identity=identity,
                     )
                 except serial.SerialTimeoutException as error:
                     # A settings refresh must not stop order processing merely
@@ -10719,6 +11252,12 @@ def main(identity: CheckerIdentity, camera_id: int | None, focus: int | float | 
                 cv2.imshow(window_name, preview)
 
             line = display.readline().decode("utf-8", errors="ignore").strip()
+            # This worker exclusively owns the display port. Menu selections
+            # may have changed after Start and do not identify the worker.
+            if line.startswith("Stop:"):
+                print(f"* Stop received for {identity}")
+                break
+
             if not line and external_scanner is not None:
                 try:
                     scanner_line = external_scanner.readline().decode(
@@ -10744,15 +11283,6 @@ def main(identity: CheckerIdentity, camera_id: int | None, focus: int | float | 
             if is_display_boot_message(line):
                 print(f"? AutoChecker {display_number} reset detected")
                 display_reset_event.set()
-                break
-
-            command = parse_command(line) if line else None
-            if (
-                command is not None
-                and command[0] == "Stop"
-                and stop_matches_identity(command[1], identity)
-            ):
-                print(f"* Stop received for {identity}")
                 break
 
             if line.startswith("changeName:"):
@@ -10897,38 +11427,58 @@ def main(identity: CheckerIdentity, camera_id: int | None, focus: int | float | 
                     Printer(message)
                     send(worker["DISPLAY"], message)
                 else:
-                    try:
-                        first_order, last_order = (
-                            parse_RETAIL_UP_print_label_command(line)
-                        )
-                    except ValueError as error:
-                        message = f"XXX {error}"
-                        Printer(message)
-                        send(worker["DISPLAY"], message)
+                    print_label_value = line[len("Print_Label:"):].strip()
+                    if print_label_value and not print_label_value.startswith("#"):
+                        label_processed = process_RETAIL_UP_collector_labels(
+                            worker,
+                            config,
+                            print_label_value,
+                        ) > 0
                     else:
-                        if last_order is None:
-                            label_processed = process_RETAIL_UP_scan(
-                                worker,
-                                config,
-                                first_order,
-                                parenthesize_print_name=True,
+                        try:
+                            first_order, last_order = (
+                                parse_RETAIL_UP_print_label_command(line)
                             )
+                        except ValueError as error:
+                            message = f"XXX {error}"
+                            Printer(message)
+                            send(worker["DISPLAY"], message)
+                            label_processed = False
                         else:
-                            label_processed = process_RETAIL_UP_label_range(
-                                worker,
-                                config,
-                                first_order,
-                                last_order,
-                            ) > 0
-                        if label_processed:
-                            settings_update_requests.put((
-                                "retail_up_progress",
-                                display_number,
-                            ))
+                            if last_order is None:
+                                label_processed = process_RETAIL_UP_scan(
+                                    worker,
+                                    config,
+                                    first_order,
+                                    parenthesize_print_name=True,
+                                )
+                            else:
+                                label_processed = process_RETAIL_UP_label_range(
+                                    worker,
+                                    config,
+                                    first_order,
+                                    last_order,
+                                ) > 0
+                    if label_processed:
+                        settings_update_requests.put((
+                            "retail_up_progress",
+                            display_number,
+                        ))
+
+            if line == "ShowOrder":
+                if identity.department.upper() != RETAIL_UP_DEPARTMENT:
+                    message = "XXX ShowOrder is available only for RETAIL_UP"
+                    Printer(message)
+                    send(worker["DISPLAY"], message)
+                else:
+                    show_RETAIL_UP_current_order(worker, config)
 
             if line in {"ReapitLabel", "RepeatLabel"}:
                 try:
-                    message = repeat_last_printed_label(worker)
+                    message = repeat_last_printed_label(
+                        worker,
+                        active_order_id=current_order,
+                    )
                 except Exception as error:
                     message = f"XXX Cannot repeat label: {error}"
                 Printer(message)
@@ -11149,6 +11699,13 @@ def main(identity: CheckerIdentity, camera_id: int | None, focus: int | float | 
 
 
 
+DISPLAY_PACKET_MAX_BYTES = 32768
+DISPLAY_PACKET_MAX_ATTEMPTS = 3
+DISPLAY_PACKET_ACK_TIMEOUT = 4.0
+DISPLAY_PACKET_MAX_PENDING = 64
+DISPLAY_PACKET_PROBE = b"<PKT?>\n"
+
+
 class DisplaySerialConnection:
     """Serialize display writes and maintain heartbeat in a daemon thread."""
 
@@ -11160,6 +11717,11 @@ class DisplaySerialConnection:
         self._connection = connection
         self._heartbeat_interval = heartbeat_interval
         self._write_lock = threading.Lock()
+        self._packet_supported = False
+        self._packet_number = secrets.randbits(31)
+        self._pending_packets: deque[tuple[int, bytes]] = deque()
+        self._packet_attempts = 0
+        self._packet_deadline = 0.0
         self._stop_heartbeat = threading.Event()
         self._heartbeat_thread = threading.Thread(
             target=self._heartbeat_loop,
@@ -11167,6 +11729,10 @@ class DisplaySerialConnection:
             daemon=True,
         )
         self._heartbeat_thread.start()
+        try:
+            self.write(DISPLAY_PACKET_PROBE)
+        except (serial.SerialException, OSError):
+            pass
 
     def _heartbeat_loop(self) -> None:
         while not self._stop_heartbeat.wait(self._heartbeat_interval):
@@ -11174,13 +11740,87 @@ class DisplaySerialConnection:
                 with self._write_lock:
                     if not self._connection.is_open:
                         return
+                    if not self._packet_supported:
+                        self._connection.write(DISPLAY_PACKET_PROBE)
                     self._connection.write(DISPLAY_HEARTBEAT_PACKET)
                     self._connection.flush()
+                    if self._pending_packets and time.monotonic() >= self._packet_deadline:
+                        self._retry_packet_locked("ACK timeout")
             except (serial.SerialException, OSError):
                 # A display reset can cause one temporary write failure. Keep
                 # retrying while the owner still holds the open connection.
                 if self._stop_heartbeat.is_set() or not self._connection.is_open:
                     return
+
+    def send_text_packet(self, payload: bytes) -> None:
+        with self._write_lock:
+            if not self._packet_supported:
+                self._connection.write(b"<BEGIN>\n" + payload + b"<END>\n")
+                self._connection.flush()
+                return
+            if len(payload) > DISPLAY_PACKET_MAX_BYTES:
+                print(f"XXX {self.port}: display packet too large ({len(payload)} bytes)")
+                return
+            if len(self._pending_packets) >= DISPLAY_PACKET_MAX_PENDING:
+                print(f"XXX {self.port}: display packet queue is full")
+                return
+            self._packet_number = self._packet_number % 0xFFFFFFFF + 1
+            number = self._packet_number
+            crc = zlib.crc32(payload)
+            frame = (
+                f"\n<BEGIN:{number}:{len(payload)}:{crc:08X}>\n".encode("ascii")
+                + payload
+                + f"<END:{number}>\n".encode("ascii")
+            )
+            self._pending_packets.append((number, frame))
+            if len(self._pending_packets) == 1:
+                self._send_head_locked()
+
+    def _send_head_locked(self) -> None:
+        self._packet_attempts += 1
+        self._packet_deadline = time.monotonic() + DISPLAY_PACKET_ACK_TIMEOUT
+        self._connection.write(self._pending_packets[0][1])
+        self._connection.flush()
+        self._packet_deadline = time.monotonic() + DISPLAY_PACKET_ACK_TIMEOUT
+
+    def _finish_head_locked(self) -> None:
+        self._pending_packets.popleft()
+        self._packet_attempts = 0
+        if self._pending_packets:
+            self._send_head_locked()
+
+    def _retry_packet_locked(self, reason: str) -> None:
+        number = self._pending_packets[0][0]
+        if self._packet_attempts >= DISPLAY_PACKET_MAX_ATTEMPTS:
+            print(f"XXX {self.port}: display packet {number} not delivered ({reason})")
+            self._finish_head_locked()
+            return
+        print(f"? {self.port}: retrying display packet {number} ({reason}), attempt {self._packet_attempts + 1}")
+        self._send_head_locked()
+
+    def readline(self) -> bytes:
+        line = self._connection.readline()
+        reply = line.strip()
+        if reply == b"PKT:READY":
+            with self._write_lock:
+                self._packet_supported = True
+            return b""
+        match = re.fullmatch(rb"PKT:(ACK|NACK):([0-9]{1,10})", reply)
+        if match:
+            with self._write_lock:
+                number = int(match[2])
+                if match[1] == b"NACK":
+                    print(f"? {self.port}: display requested retry for packet {number}")
+                if self._pending_packets and number == self._pending_packets[0][0]:
+                    try:
+                        if match[1] == b"ACK":
+                            self._finish_head_locked()
+                        else:
+                            self._retry_packet_locked("NACK")
+                    except (serial.SerialException, OSError) as error:
+                        print(f"XXX {self.port}: display packet write failed: {error}")
+            return b""
+        return line
 
     def write(self, data: bytes) -> int:
         with self._write_lock:
@@ -11245,7 +11885,6 @@ def create_launcher_RETAIL_worker(settings: dict) -> dict:
         "HAS_CAMERA": False,
         "PRINTER": "",
         # Raw browser names (mpdf/qwe/qwez) always arrive on this computer.
-        # In support mode only their finalized files are sent to the main PC.
         "LOCAL_DOWNLOADS": Path.home() / "Downloads",
     }
     configure_worker_storage(worker, settings)
@@ -11462,27 +12101,44 @@ def toggle_launcher_order_cancelled(worker: dict, order_id: str) -> bool:
 
 
 def send_launcher_label_part(worker: dict, part_number: int) -> bool:
-    """Implement `send part N` through the authenticated HTTP transport."""
-    if not worker.get("SUPPORT"):
-        print(
-            "XXX send part is unavailable when support is false: "
-            "this is already the main computer"
-        )
-        return False
+    """Publish a complete Label PDF on the main PC, or send it there over HTTP."""
     filename = (
         f"{datetime.date.today():%d.%m.%Y} Part {part_number} (Label).pdf"
     )
-    source = launcher_local_downloads(worker) / filename
-    if not source.is_file():
-        print(f"XXX Today's Label PDF was not found: {source.name}")
-        return False
-    network_client = worker.get("NETWORK_CLIENT")
-    if network_client is None:
-        print("XXX Main AutoChecker is unavailable; Label PDF was not sent")
-        return False
+    downloads = launcher_local_downloads(worker)
+    draft = launcher_label_drafts(downloads) / filename
+    published = downloads / filename
     try:
-        network_client.upload_file(source, worker.get("NAME", "Launcher"))
-    except (NetworkUnavailableError, NetworkAPIError, OSError) as error:
+        with portalocker.Lock(
+            str(downloads / ".AutoChecker_raw_downloads.lock"),
+            mode="a+", encoding="utf-8", timeout=5,
+        ):
+            if any((downloads / name).is_file() for name in ("qwe.pdf", "qwez.pdf")):
+                print("XXX Label PDF is still being prepared; retry send part when ready")
+                return False
+            source = draft if draft.is_file() else published
+            if not source.is_file():
+                print(f"XXX Today's Label PDF was not found: {filename}")
+                return False
+            if not worker.get("SUPPORT"):
+                if source == draft:
+                    os.replace(draft, published)
+                    print(f"* Label PDF published: {filename}")
+                else:
+                    print(f"* Label PDF already published: {filename}")
+                return True
+            network_client = worker.get("NETWORK_CLIENT")
+            if network_client is None:
+                print("XXX Main AutoChecker is unavailable; Label PDF was not sent")
+                return False
+            network_client.upload_file(source, worker.get("NAME", "Launcher"))
+            if source == draft:
+                try:
+                    copy_file_atomically(draft, published)
+                    draft.unlink()
+                except OSError as error:
+                    print(f"? Label sent but could not finalize local draft {filename}: {error}")
+    except (NetworkUnavailableError, NetworkAPIError, OSError, portalocker.exceptions.LockException) as error:
         print(f"XXX Cannot send {filename}: {error}")
         return False
     print(f"* Label PDF sent to main AutoChecker: {filename}")
@@ -11499,7 +12155,7 @@ def handle_launcher_console_command(
     if command.casefold() == "help":
         print("check                 - check today's RETAIL orders")
         print("cancel [#]1234567     - add or remove Cancelled")
-        print("send part N           - send today's Label PDF to the main PC")
+        print("send part N           - publish today's finished Label PDF")
         return
     if command.casefold() == "check":
         check_launcher_orders_completion(worker)
@@ -11543,6 +12199,84 @@ def create_support_network_client(settings: dict) -> AutoCheckerNetworkClient:
         preferred_server_id=str(network.get("server_id", "")).strip(),
         outbox_dir=DESKTOP_DIR / "RETAIL" / "Network_Outbox",
     )
+
+
+def publish_support_downloads(worker: dict, client: AutoCheckerNetworkClient) -> None:
+    """Offer stable local order/change PDFs; regular labels are manual only."""
+    downloads = launcher_local_downloads(worker)
+    today = re.escape(f"{datetime.date.today():%d.%m.%Y}")
+    order_pattern = re.compile(rf"{today} Part [1-9]\d*\.pdf", re.IGNORECASE)
+    change_pattern = re.compile(
+        rf"Change(?: Label)? #[0-9]+(?:, #[0-9]+)* \({today}\)\.pdf", re.IGNORECASE
+    )
+    handled = worker.setdefault("SUPPORT_PDF_HANDLED", {})
+    failed = worker.setdefault("SUPPORT_PDF_UPLOAD_FAILED", {})
+    manifest = None
+    for source in sorted(downloads.iterdir(), key=lambda path: path.name.casefold()):
+        key = source.name.casefold()
+        if not (order_pattern.fullmatch(source.name) or change_pattern.fullmatch(source.name)):
+            continue
+        if source.is_symlink() or not source.is_file():
+            continue
+        stat = source.stat()
+        signature = (stat.st_size, stat.st_mtime_ns)
+        if handled.get(key) == signature or not raw_download_is_stable(worker, source):
+            continue
+        retry = failed.get(key)
+        if retry is not None and retry[0] == signature and time.monotonic() < retry[1]:
+            continue
+        try:
+            checksum = client._sha256(source)
+            if client.downloaded_pdf_hash(source) != checksum:
+                if manifest is None:
+                    manifest = {
+                        entry["name"].casefold(): entry.get("sha256")
+                        for entry in client.get_manifest()["files"]
+                    }
+                if key not in manifest:
+                    client.upload_file(source, worker["NAME"], preserve_existing=True)
+                    print(f"* Local PDF sent to main AutoChecker: {source.name}")
+                    if order_pattern.fullmatch(source.name):
+                        with portalocker.Lock(
+                            str(downloads / ".AutoChecker_raw_downloads.lock"),
+                            mode="a+", encoding="utf-8", timeout=5,
+                        ):
+                            remember_launcher_label_part(downloads, source.name)
+                elif manifest[key] != checksum:
+                    print(f"? Main already has a different {source.name}; not uploaded")
+            handled[key] = signature
+            failed.pop(key, None)
+        except (NetworkUnavailableError, NetworkAPIError, OSError, portalocker.exceptions.LockException) as error:
+            if retry is None or retry[0] != signature:
+                print(f"XXX Cannot upload {source.name}: {error}")
+            failed[key] = (signature, time.monotonic() + ORDER_SOURCE_RETRY_INTERVAL)
+
+
+def support_download_publisher_loop(settings: dict, stop_event: threading.Event) -> None:
+    """Do browser imports/HTTP uploads without blocking display handling."""
+    downloads = Path.home() / "Downloads"
+    worker = {
+        "SUPPORT": True,
+        "NAME": "Launcher",
+        "LOCAL_DOWNLOADS": downloads,
+        "DOWNLOAD_DIRECTORIES": [downloads],
+    }
+    try:
+        client = create_support_network_client(settings)
+    except ValueError as error:
+        print(f"XXX Support PDF publisher unavailable: {error}")
+        return
+    last_error = None
+    while not stop_event.is_set():
+        try:
+            publish_support_downloads(worker, client)
+            process_pending_admin_download_files(worker, client)
+            last_error = None
+        except Exception as error:
+            if str(error) != last_error:
+                last_error = str(error)
+                print(f"XXX Support PDF publisher: {error}")
+        stop_event.wait(ORDER_SOURCE_SCAN_INTERVAL)
 
 
 def merge_support_network_catalogs(
@@ -11739,7 +12473,10 @@ class AutoCheckerNetworkBackend:
                 if key in active_parts or key[0] == today_text:
                     files.append(path)
                 continue
-            change_ids = RETAIL_change_label_pdf_order_ids(path)
+            change_ids = (
+                RETAIL_change_label_pdf_order_ids(path)
+                or RETAIL_change_pdf_order_ids(path)
+            )
             if change_ids and (
                 any(order_id in active_orders for order_id in change_ids)
                 or f"({today_text})" in path.name
@@ -11865,7 +12602,9 @@ class AutoCheckerNetworkBackend:
             order_id = self._payload_text(payload, "order_id")
             if not order_id.startswith("#"):
                 order_id = "#" + order_id
-            status = claim_RETAIL_order(worker, order_id)
+            # /orders/claim is the explicit barcode path. /orders/next
+            # still reserves only free orders.
+            status = claim_RETAIL_order(worker, order_id, allow_assigned=True)
             if status not in {"claimed", "active"}:
                 raise NetworkAPIError(409, f"Order unavailable {order_id}: {status}")
             MAIN_NETWORK_EVENTS.put(("order_claimed", (order_id,)))
@@ -11906,6 +12645,87 @@ class AutoCheckerNetworkBackend:
                 "statistics_revision": self.get_statistics_snapshot()["revision"],
             }
         return self._idempotent(payload, action)
+
+    def set_order_cancellation(self, payload: dict) -> dict:
+        """Apply an explicit cancellation state to today's authoritative order."""
+        order_id = self._payload_text(payload, "order_id")
+        cancelled = payload.get("cancelled")
+        if not re.fullmatch(r"#\d+", order_id, re.ASCII) or type(cancelled) is not bool:
+            raise NetworkAPIError(400, "Invalid order number or cancellation state")
+
+        def action() -> dict:
+            stat_file = retail_statistics_file({})
+            if self._payload_text(payload, "filename") != stat_file.name:
+                raise NetworkAPIError(409, "Statistics date changed; run the command again")
+            if not stat_file.is_file():
+                raise NetworkAPIError(404, "Today's statistics file is unavailable")
+            part = None
+            position = 0
+            with _locked_statistics_file(stat_file) as file:
+                file.seek(0)
+                lines = file.readlines()
+                for index, line in enumerate(lines):
+                    header = re.match(r"^-+\d{2}\.\d{2}\.\d{4} Part (\d+)\.pdf-+", line, re.I)
+                    if header:
+                        part, position = int(header[1]), 0
+                        continue
+                    stored_id = retail_order_id_from_stat_line(line)
+                    if stored_id is None:
+                        continue
+                    position += 1
+                    if stored_id != order_id:
+                        continue
+                    raw = line.rstrip("\r\n")
+                    previous = retail_stat_is_cancelled(raw)
+                    assembled, packed = launcher_statistics_order_progress(raw)
+                    if previous != cancelled:
+                        if cancelled:
+                            updated = raw + " Cancelled"
+                        else:
+                            marker = re.search(r"(?<!\S)#\d+(?=\s|$)", raw)
+                            prefix = raw[:marker.end()]
+                            suffix = retail_stat_order_suffix(raw)
+                            suffix = re.sub(r"\s+Cancelled(?=\s|$)", "", suffix, flags=re.I)
+                            updated = (prefix + suffix).rstrip()
+                        lines[index] = updated + ("\n" if line.endswith("\n") else "")
+                        file.seek(0)
+                        file.writelines(lines)
+                        file.truncate()
+                        file.flush()
+                        MAIN_NETWORK_EVENTS.put(("orders_updated", (order_id,)))
+                        MAIN_NETWORK_EVENTS.put(("retail_up_header", ()))
+                    return {
+                        "order_id": order_id, "cancelled": cancelled,
+                        "previously_cancelled": previous, "assembled": assembled,
+                        "packed": packed, "part": part, "position": position,
+                    }
+            raise NetworkAPIError(404, f"Order not found {order_id}")
+
+        return self._idempotent(payload, action)
+
+    _ORDER_PHOTO_NAME = re.compile(
+        r"#?(?P<number>[0-9]+)(?:_[0-9]+)?\.(?:bmp|heic|jpe?g|jfif|png|tiff?|webp)",
+        re.I,
+    )
+
+    def list_order_photos(self, number: str) -> list[str]:
+        if not re.fullmatch(r"[0-9]+", number):
+            raise NetworkAPIError(400, "Invalid photo order number")
+        photo_dir, _ = department_paths("RETAIL")
+        return sorted(
+            path.name for path in photo_dir.iterdir()
+            if (match := self._ORDER_PHOTO_NAME.fullmatch(path.name))
+            and match["number"] == number and not path.is_symlink() and path.is_file()
+        )
+
+    def resolve_order_photo(self, filename: str) -> Path:
+        if not self._ORDER_PHOTO_NAME.fullmatch(filename):
+            raise NetworkAPIError(400, "Invalid order photo filename")
+        photo_dir, _ = department_paths("RETAIL")
+        path = photo_dir / filename
+        if path.is_symlink() or not path.is_file():
+            raise NetworkAPIError(404, "Photo is no longer available")
+        return path
 
     def pack_order(self, payload: dict) -> dict:
         def action() -> dict:
@@ -11955,6 +12775,8 @@ class AutoCheckerNetworkBackend:
                 add_plus=not manually,
                 manual_plus=manually,
             )
+            if number == 1:
+                MAIN_NETWORK_EVENTS.put(("collector_completed", (order_id,)))
             MAIN_NETWORK_EVENTS.put(("orders_updated", (order_id,)))
             MAIN_NETWORK_EVENTS.put(("retail_up_header", ()))
             return {
@@ -11965,11 +12787,14 @@ class AutoCheckerNetworkBackend:
         return self._idempotent(payload, action)
 
     def save_uploaded_file(self, payload: dict, data: bytes) -> dict:
-        """Accept the maintained `send part N` Label PDF over HTTP."""
+        """Accept approved files and assign a canonical Part to raw order PDFs."""
         def action() -> dict:
             filename = self._payload_text(payload, "filename")
-            if Path(filename).name != filename or not re.fullmatch(
-                r"\d{2}\.\d{2}\.\d{4} Part \d+ \(Label\)\.pdf",
+            raw_order = filename.casefold() == "mpdf.pdf"
+            if not raw_order and not re.fullmatch(
+                r"(?:\d{2}\.\d{2}\.\d{4} Part \d+(?: \(Label\))?"
+                r"|Change(?: Label)? #[0-9]+(?:, #[0-9]+)* "
+                r"\(\d{2}\.\d{2}\.\d{4}\))\.pdf",
                 filename,
                 re.IGNORECASE,
             ):
@@ -11981,15 +12806,42 @@ class AutoCheckerNetworkBackend:
             if not secrets.compare_digest(expected_hash, actual_hash):
                 raise NetworkAPIError(400, "Uploaded file checksum mismatch")
             self.downloads.mkdir(parents=True, exist_ok=True)
-            target = self.downloads / filename
-            temporary = target.with_name(
-                f".{target.name}.{uuid.uuid4().hex}.part"
-            )
-            try:
-                temporary.write_bytes(data)
-                os.replace(temporary, target)
-            finally:
-                temporary.unlink(missing_ok=True)
+            # Share the allocation lock with the local mpdf.pdf processor.
+            with portalocker.Lock(
+                str(self.downloads / ".AutoChecker_orders.lock"),
+                mode="a+", encoding="utf-8", timeout=30,
+            ):
+                if raw_order:
+                    today = datetime.date.today()
+                    part_number = 0
+                    for date, part, _, pdf_path, _ in _available_RETAIL_order_sources([self.downloads]):
+                        if date != today:
+                            continue
+                        part_number = max(part_number, part)
+                        if (
+                            pdf_path is not None
+                            and pdf_path.stat().st_size == len(data)
+                            and self._file_sha256(pdf_path) == actual_hash
+                        ):
+                            return {"filename": pdf_path.name, "sha256": actual_hash}
+                    filename = f"{today:%d.%m.%Y} Part {part_number + 1}.pdf"
+                target = self.downloads / filename
+                preserve = raw_order or payload.get("preserve_existing") is True
+                if target.is_file():
+                    if self._file_sha256(target) == actual_hash:
+                        return {"filename": filename, "sha256": actual_hash}
+                    if preserve:
+                        raise NetworkAPIError(409, f"Main already has a different {filename}")
+                elif preserve and re.fullmatch(
+                    r"\d{2}\.\d{2}\.\d{4} Part \d+\.pdf", filename, re.IGNORECASE
+                ) and RETAIL_order_cache_path(target).is_file():
+                    raise NetworkAPIError(409, f"Main already imported {filename}")
+                temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
+                try:
+                    temporary.write_bytes(data)
+                    os.replace(temporary, target)
+                finally:
+                    temporary.unlink(missing_ok=True)
             return {"filename": filename, "sha256": actual_hash}
         return self._idempotent(payload, action)
 
@@ -12035,6 +12887,7 @@ def dispatcher() -> None:
     label_ocr_running_event: multiprocessing.Event = multiprocessing.Event()
     support_http_client = None
     next_network_catalog_sync = 0.0
+    support_publisher_stop = threading.Event()
     if support_mode_enabled(settings):
         try:
             support_http_client = create_support_network_client(settings)
@@ -12089,6 +12942,24 @@ def dispatcher() -> None:
             daemon=True,
         ).start()
         launcher_console_started = True
+
+    if support_mode_enabled(settings):
+        threading.Thread(
+            target=support_download_publisher_loop,
+            args=(settings, support_publisher_stop),
+            name="AutoChecker support PDF publisher",
+            daemon=True,
+        ).start()
+
+    try:
+        retail_up_collector_orders = (
+            RETAIL_UP_pending_collector_orders(launcher_retail_worker)
+            if launcher_retail_worker is not None
+            else {}
+        )
+    except Exception as error:
+        retail_up_collector_orders = {}
+        print(f"XXX Cannot restore pending collector names: {error}")
 
     idle_displays: dict[str, serial.Serial] = {}
     workers: dict[str, multiprocessing.Process] = {}
@@ -12160,11 +13031,38 @@ def dispatcher() -> None:
                         worker_identities,
                         event_order_ids,
                     )
+                    retail_up_collector_orders = (
+                        refresh_RETAIL_UP_collector_state(
+                            launcher_retail_worker,
+                            retail_up_collector_orders,
+                            worker_update_queues,
+                            worker_identities,
+                        )
+                    )
                 elif event_name == "retail_up_header":
                     broadcast_RETAIL_UP_header(
                         worker_update_queues,
                         worker_identities,
                     )
+                    retail_up_collector_orders = (
+                        refresh_RETAIL_UP_collector_state(
+                            launcher_retail_worker,
+                            retail_up_collector_orders,
+                            worker_update_queues,
+                            worker_identities,
+                        )
+                    )
+                elif event_name == "collector_completed":
+                    for completed_order_id in event_order_ids:
+                        retail_up_collector_orders = (
+                            refresh_RETAIL_UP_collector_state(
+                                launcher_retail_worker,
+                                retail_up_collector_orders,
+                                worker_update_queues,
+                                worker_identities,
+                                preferred_order_id=str(completed_order_id),
+                            )
+                        )
 
             # A stopped worker releases its port; the dispatcher can listen to it again.
             for display_number, process in list(workers.items()):
@@ -12253,6 +13151,11 @@ def dispatcher() -> None:
                         launcher_retail_worker = create_launcher_RETAIL_worker(
                             settings
                         )
+                        retail_up_collector_orders = (
+                            RETAIL_UP_pending_collector_orders(
+                                launcher_retail_worker
+                            )
+                        )
                     if not launcher_console_started:
                         threading.Thread(
                             target=launcher_console_loop,
@@ -12333,6 +13236,14 @@ def dispatcher() -> None:
                                 worker_update_queues,
                                 worker_identities,
                             )
+                    retail_up_collector_orders = (
+                        refresh_RETAIL_UP_collector_state(
+                            launcher_retail_worker,
+                            retail_up_collector_orders,
+                            worker_update_queues,
+                            worker_identities,
+                        )
+                    )
                     if retail_monitor_last_error is not None:
                         print("* RETAIL order monitor resumed")
                         retail_monitor_last_error = None
@@ -12641,6 +13552,7 @@ def dispatcher() -> None:
 
             settings_changed = False
             retail_up_progress_changed = False
+            retail_up_collector_events: list[str] = []
             claimed_RETAIL_orders: set[str] = set()
             while True:
                 try:
@@ -12651,6 +13563,16 @@ def dispatcher() -> None:
                         and update_request[0] == "retail_up_progress"
                     ):
                         retail_up_progress_changed = True
+                    elif (
+                        isinstance(update_request, tuple)
+                        and update_request
+                        and update_request[0] == "retail_up_collectors_changed"
+                    ):
+                        retail_up_collector_events.append(
+                            str(update_request[2])
+                            if len(update_request) >= 3
+                            else ""
+                        )
                     elif (
                         isinstance(update_request, tuple)
                         and len(update_request) >= 3
@@ -12667,6 +13589,20 @@ def dispatcher() -> None:
                 broadcast_RETAIL_UP_header(
                     worker_update_queues,
                     worker_identities,
+                )
+                retail_up_collector_orders = refresh_RETAIL_UP_collector_state(
+                    launcher_retail_worker,
+                    retail_up_collector_orders,
+                    worker_update_queues,
+                    worker_identities,
+                )
+            for completed_order_id in retail_up_collector_events:
+                retail_up_collector_orders = refresh_RETAIL_UP_collector_state(
+                    launcher_retail_worker,
+                    retail_up_collector_orders,
+                    worker_update_queues,
+                    worker_identities,
+                    preferred_order_id=completed_order_id or None,
                 )
             if claimed_RETAIL_orders:
                 broadcast_RETAIL_order_claimed(
@@ -13004,6 +13940,21 @@ def dispatcher() -> None:
                 worker_update_queues[display_number] = display_update_queue
                 worker_reset_events[display_number] = display_reset_event
                 worker_disconnect_events[display_number] = display_disconnect_event
+                if identity.department.upper() == RETAIL_UP_DEPARTMENT:
+                    try:
+                        display_update_queue.put_nowait((
+                            "retail_up_collectors",
+                            {
+                                name: tuple(order_ids)
+                                for name, order_ids
+                                in retail_up_collector_orders.items()
+                            },
+                        ))
+                    except (OSError, ValueError, queue.Full) as error:
+                        print(
+                            f"XXX Cannot initialize collector names on "
+                            f"AutoChecker {display_number}: {error}"
+                        )
 
                 settings = load_settings()
                 refresh_idle_display_data(
@@ -13028,6 +13979,7 @@ def dispatcher() -> None:
     except KeyboardInterrupt:
         print("* Dispatcher stopped")
     finally:
+        support_publisher_stop.set()
         for display in idle_displays.values():
             close_serial_safely(display)
         for update_queue in worker_update_queues.values():
@@ -13048,7 +14000,6 @@ def dispatcher() -> None:
 
 
 if __name__ == "__main__":
-    multiprocessing.freeze_support()
     check_for_updates()
     ensure_default_sound_file()
     startup_settings = ensure_settings_schema()

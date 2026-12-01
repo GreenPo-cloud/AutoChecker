@@ -13,13 +13,14 @@ import hmac
 import json
 import os
 import re
+import shutil
 import socket
 import threading
 import uuid
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import portalocker
 import requests
@@ -270,9 +271,22 @@ class AutoCheckerNetworkServer:
                             **owner.backend.get_file_manifest(),
                         })
                         return
-                    if path.startswith(f"/api/v{API_VERSION}/files/"):
+                    if path.startswith(f"/api/v{API_VERSION}/photos/orders/"):
+                        order_id = path.rsplit("/", 1)[-1]
+                        self._json_response(200, {
+                            "ok": True,
+                            "filenames": owner.backend.list_order_photos(order_id),
+                        })
+                        return
+                    if path.startswith((
+                        f"/api/v{API_VERSION}/files/",
+                        f"/api/v{API_VERSION}/photos/files/",
+                    )):
                         file_id = unquote(path.rsplit("/", 1)[-1])
-                        file_path = Path(owner.backend.resolve_file(file_id))
+                        if path.startswith(f"/api/v{API_VERSION}/photos/files/"):
+                            file_path = owner.backend.resolve_order_photo(file_id)
+                        else:
+                            file_path = Path(owner.backend.resolve_file(file_id))
                         if not file_path.is_file():
                             raise NetworkAPIError(404, "File is no longer available")
                         size = file_path.stat().st_size
@@ -317,6 +331,7 @@ class AutoCheckerNetworkServer:
                         f"/api/v{API_VERSION}/orders/claim": "claim_order",
                         f"/api/v{API_VERSION}/orders/release": "release_order",
                         f"/api/v{API_VERSION}/orders/cancel": "cancel_order",
+                        f"/api/v{API_VERSION}/orders/cancellation": "set_order_cancellation",
                         f"/api/v{API_VERSION}/orders/pack": "pack_order",
                     }
                     if path in routes:
@@ -467,9 +482,10 @@ class AutoCheckerNetworkClient:
                     endpoint.base_url + path,
                     headers=headers,
                     timeout=request_timeout,
+                    allow_redirects=False,
                     **kwargs,
                 )
-                if response.status_code >= 400:
+                if not 200 <= response.status_code < 300:
                     try:
                         message = response.json().get("error", response.text)
                     except ValueError:
@@ -523,6 +539,54 @@ class AutoCheckerNetworkClient:
         return digest.hexdigest()
 
     @staticmethod
+    def _pdf_receipt(path: Path) -> Path:
+        name_id = hashlib.sha256(path.name.casefold().encode("utf-8")).hexdigest()
+        return path.parent / ".AutoChecker_file_sync" / f"{name_id}.sha256"
+
+    @classmethod
+    def downloaded_pdf_hash(cls, path: Path) -> str:
+        try:
+            return cls._pdf_receipt(path).read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            return ""
+
+    @classmethod
+    def _remember_downloaded_pdf(cls, path: Path, digest: str) -> None:
+        receipt = cls._pdf_receipt(path)
+        if cls.downloaded_pdf_hash(path) == digest:
+            return
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        temporary = receipt.with_suffix(f".{uuid.uuid4().hex}.part")
+        try:
+            temporary.write_text(digest, encoding="ascii")
+            os.replace(temporary, receipt)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @classmethod
+    def _preserve_local_pdf(cls, target: Path, incoming_hash: str) -> None:
+        if not target.is_file():
+            return
+        local_hash = cls._sha256(target)
+        if local_hash in {incoming_hash, cls.downloaded_pdf_hash(target)}:
+            return
+        # Preserve local work before replacing it with the authoritative copy.
+        backup = (
+            target.parent / ".AutoChecker_file_sync" / "Conflicts"
+            / local_hash / target.name
+        )
+        if backup.is_file():
+            return
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        temporary = backup.with_suffix(f".{uuid.uuid4().hex}.part")
+        try:
+            shutil.copy2(target, temporary)
+            os.replace(temporary, backup)
+        finally:
+            temporary.unlink(missing_ok=True)
+        print(f"? Local PDF differs from main; saved local copy: {backup}")
+
+    @staticmethod
     def _show_progress(name: str, current: int, total: int, last: int) -> int:
         percent = 100 if total <= 0 else min(100, int(current * 100 / total))
         if percent == last and current < total:
@@ -556,10 +620,15 @@ class AutoCheckerNetworkClient:
             expected_size = int(entry.get("size", -1))
             expected_mtime_ns = int(entry.get("mtime_ns", 0))
             target = downloads_dir / name
+            is_pdf = target.suffix.casefold() == ".pdf"
             if target.is_file() and target.stat().st_size == expected_size:
-                if target.stat().st_mtime_ns == expected_mtime_ns:
+                if target.stat().st_mtime_ns == expected_mtime_ns and (
+                    not is_pdf or self.downloaded_pdf_hash(target) == expected_hash
+                ):
                     continue
                 if self._sha256(target) == expected_hash:
+                    if is_pdf:
+                        self._remember_downloaded_pdf(target, expected_hash)
                     if expected_mtime_ns > 0:
                         os.utime(
                             target,
@@ -593,7 +662,11 @@ class AutoCheckerNetworkClient:
                     raise NetworkAPIError(
                         502, f"Downloaded file verification failed: {name}"
                     )
+                if is_pdf:
+                    self._preserve_local_pdf(target, expected_hash)
                 os.replace(temporary, target)
+                if is_pdf:
+                    self._remember_downloaded_pdf(target, expected_hash)
                 if expected_mtime_ns > 0:
                     os.utime(
                         target,
@@ -692,6 +765,23 @@ class AutoCheckerNetworkClient:
             "/orders/cancel", order_id=order_id, name=name
         )
 
+    def set_order_cancellation(
+        self, order_id: str, filename: str, cancelled: bool
+    ) -> dict:
+        return self._order_request(
+            "/orders/cancellation", order_id=order_id,
+            filename=filename, cancelled=cancelled,
+        )
+
+    def list_order_photos(self, order_id: str) -> list[str]:
+        number = order_id.lstrip("#")
+        if not number.isascii() or not number.isdigit():
+            raise ValueError("Invalid photo order number")
+        return self._json("GET", f"/photos/orders/{number}")["filenames"]
+
+    def download_order_photo(self, filename: str) -> bytes:
+        return self._request("GET", "/photos/files/" + quote(filename, safe="")).content
+
     def pack_order(
         self,
         order_id: str,
@@ -763,16 +853,20 @@ class AutoCheckerNetworkClient:
             )
             return {"ok": True, "queued": True, "filename": Path(path).name}
 
-    def upload_file(self, path: Path, name: str) -> dict:
+    def upload_file(
+        self, path: Path, name: str, *, preserve_existing: bool = False,
+    ) -> dict:
         """Upload one explicit support file to the main Downloads folder."""
         path = Path(path)
+        data = path.read_bytes()
         metadata = {
             "request_id": uuid.uuid4().hex,
             "client_id": self.client_id,
             "session_id": self.session_id,
             "name": name,
             "filename": path.name,
-            "sha256": self._sha256(path),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "preserve_existing": preserve_existing,
         }
         headers = {
             "X-AutoChecker-Meta": self._photo_meta_header(metadata),
@@ -781,7 +875,7 @@ class AutoCheckerNetworkClient:
         response = self._request(
             "POST",
             "/files/upload",
-            data=path.read_bytes(),
+            data=data,
             headers=headers,
             timeout=max(self.timeout, 300),
         )
